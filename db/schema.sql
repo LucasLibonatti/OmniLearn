@@ -5,6 +5,8 @@
 -- e execute uma vez só. Pode ser reexecutado com segurança.
 -- ============================================================================
 
+begin;
+
 create extension if not exists pgcrypto;
 
 -- ============================================================================
@@ -242,10 +244,16 @@ create or replace function public.start_session(
   p_topic_filter text default null,
   p_planned int default 18
 ) returns uuid
-language plpgsql as $$
+language plpgsql
+security invoker
+set search_path = pg_catalog, pg_temp as $$
 declare
   v_id uuid;
 begin
+  if (p_user_id::text = nullif(current_setting('app.current_user_id', true), '')) is not true then
+    raise exception 'unauthorized: user context mismatch' using errcode = '42501';
+  end if;
+
   if not exists (select 1 from public.subjects s where s.id = p_subject_id and s.user_id = p_user_id) then
     raise exception 'subject not found';
   end if;
@@ -263,7 +271,9 @@ create or replace function public.record_answer(
   p_attempt_text text default null,
   p_time_ms int default null
 ) returns table (xp_gained int, streak_bonus boolean, session_correct int, session_total int, session_xp int)
-language plpgsql as $$
+language plpgsql
+security invoker
+set search_path = pg_catalog, pg_temp as $$
 declare
   v_owner text;
   v_streak int := 0;
@@ -274,6 +284,10 @@ declare
   v_box int;
   v_next timestamptz;
 begin
+  if (p_user_id::text = nullif(current_setting('app.current_user_id', true), '')) is not true then
+    raise exception 'unauthorized: user context mismatch' using errcode = '42501';
+  end if;
+
   select user_id into v_owner from public.sessions where id = p_session_id;
   if v_owner is null or v_owner <> p_user_id then raise exception 'session not found'; end if;
   if not exists (select 1 from public.questions q where q.id = p_question_id and q.user_id = p_user_id) then
@@ -335,7 +349,9 @@ create or replace function public.complete_session(
   p_user_id text,
   p_session_id uuid
 ) returns table (session_correct int, session_total int, session_xp int, new_xp int, streak int, level int, new_achievements jsonb)
-language plpgsql as $$
+language plpgsql
+security invoker
+set search_path = pg_catalog, pg_temp as $$
 declare
   v_owner text;
   v_correct int; v_total int; v_sxp int;
@@ -347,6 +363,10 @@ declare
   v_masters int;
   v_new_ach jsonb := '[]'::jsonb;
 begin
+  if (p_user_id::text = nullif(current_setting('app.current_user_id', true), '')) is not true then
+    raise exception 'unauthorized: user context mismatch' using errcode = '42501';
+  end if;
+
   select s.user_id, s.correct, s.total, s.xp_gained into v_owner, v_correct, v_total, v_sxp
   from public.sessions s where s.id = p_session_id;
   if v_owner is null or v_owner <> p_user_id then raise exception 'session not found'; end if;
@@ -424,12 +444,18 @@ create or replace function public.review_flashcard(
   p_question_id uuid,
   p_correct boolean
 ) returns table (box int, xp_gained int)
-language plpgsql as $$
+language plpgsql
+security invoker
+set search_path = pg_catalog, pg_temp as $$
 declare
   v_prow record;
   v_box int;
   v_xp int := case when p_correct then 10 else 3 end;
 begin
+  if (p_user_id::text = nullif(current_setting('app.current_user_id', true), '')) is not true then
+    raise exception 'unauthorized: user context mismatch' using errcode = '42501';
+  end if;
+
   if not exists (select 1 from public.questions q where q.id = p_question_id and q.user_id = p_user_id) then
     raise exception 'question not found';
   end if;
@@ -462,3 +488,149 @@ begin
 
   return query select v_box, v_xp;
 end $$;
+
+-- ============================================================================
+-- 4. PAPEL DE APLICAÇÃO (omnilearn_app) E ROW LEVEL SECURITY (Neon + Better Auth)
+-- ============================================================================
+
+-- Papel usado pelo backend após validar a sessão do Better Auth.
+do $$
+begin
+  if not exists (select 1 from pg_catalog.pg_roles where rolname = 'omnilearn_app') then
+    create role omnilearn_app nologin nosuperuser nobypassrls nocreatedb nocreaterole noreplication noinherit;
+  elsif exists (
+    select 1 from pg_catalog.pg_roles r
+    where r.rolname = 'omnilearn_app'
+      and (r.rolcanlogin or r.rolsuper or r.rolbypassrls or r.rolcreatedb or r.rolcreaterole
+           or r.rolreplication or exists (select 1 from pg_catalog.pg_auth_members m where m.member = r.oid))
+  ) then
+    raise exception 'omnilearn_app já existe com privilégios incompatíveis com RLS';
+  end if;
+end $$;
+
+-- Execute como proprietário das tabelas com permissão de criar roles.
+-- Se DATABASE_URL usar outro login, conceda omnilearn_app também a esse login para SET LOCAL ROLE.
+grant omnilearn_app to current_user;
+
+grant usage on schema public to omnilearn_app;
+grant select, insert, update, delete on table
+  public.profiles,
+  public.subjects,
+  public.materials,
+  public.questions,
+  public.answers,
+  public.sessions,
+  public.question_progress,
+  public.user_achievements,
+  public.generation_log,
+  public.ai_log,
+  public.support_messages
+to omnilearn_app;
+grant select on table public.achievements to omnilearn_app;
+grant usage, select on all sequences in schema public to omnilearn_app;
+revoke all on table public."user", public."session", public."account", public."verification" from omnilearn_app;
+
+revoke execute on function public.start_session(text, uuid, text, text, int) from public;
+grant execute on function public.start_session(text, uuid, text, text, int) to omnilearn_app;
+revoke execute on function public.record_answer(text, uuid, uuid, boolean, text, int) from public;
+grant execute on function public.record_answer(text, uuid, uuid, boolean, text, int) to omnilearn_app;
+revoke execute on function public.complete_session(text, uuid) from public;
+grant execute on function public.complete_session(text, uuid) to omnilearn_app;
+revoke execute on function public.review_flashcard(text, uuid, boolean) from public;
+grant execute on function public.review_flashcard(text, uuid, boolean) to omnilearn_app;
+
+alter table public.profiles enable row level security;
+alter table public.profiles force row level security;
+drop policy if exists profiles_user_isolation on public.profiles;
+create policy profiles_user_isolation on public.profiles
+  for all to omnilearn_app
+  using (id::text = nullif(current_setting('app.current_user_id', true), ''))
+  with check (id::text = nullif(current_setting('app.current_user_id', true), ''));
+
+alter table public.subjects enable row level security;
+alter table public.subjects force row level security;
+drop policy if exists subjects_user_isolation on public.subjects;
+create policy subjects_user_isolation on public.subjects
+  for all to omnilearn_app
+  using (user_id::text = nullif(current_setting('app.current_user_id', true), ''))
+  with check (user_id::text = nullif(current_setting('app.current_user_id', true), ''));
+
+alter table public.materials enable row level security;
+alter table public.materials force row level security;
+drop policy if exists materials_user_isolation on public.materials;
+create policy materials_user_isolation on public.materials
+  for all to omnilearn_app
+  using (user_id::text = nullif(current_setting('app.current_user_id', true), ''))
+  with check (user_id::text = nullif(current_setting('app.current_user_id', true), ''));
+
+alter table public.questions enable row level security;
+alter table public.questions force row level security;
+drop policy if exists questions_user_isolation on public.questions;
+create policy questions_user_isolation on public.questions
+  for all to omnilearn_app
+  using (user_id::text = nullif(current_setting('app.current_user_id', true), ''))
+  with check (user_id::text = nullif(current_setting('app.current_user_id', true), ''));
+
+alter table public.answers enable row level security;
+alter table public.answers force row level security;
+drop policy if exists answers_user_isolation on public.answers;
+create policy answers_user_isolation on public.answers
+  for all to omnilearn_app
+  using (user_id::text = nullif(current_setting('app.current_user_id', true), ''))
+  with check (user_id::text = nullif(current_setting('app.current_user_id', true), ''));
+
+alter table public.sessions enable row level security;
+alter table public.sessions force row level security;
+drop policy if exists sessions_user_isolation on public.sessions;
+create policy sessions_user_isolation on public.sessions
+  for all to omnilearn_app
+  using (user_id::text = nullif(current_setting('app.current_user_id', true), ''))
+  with check (user_id::text = nullif(current_setting('app.current_user_id', true), ''));
+
+alter table public.question_progress enable row level security;
+alter table public.question_progress force row level security;
+drop policy if exists question_progress_user_isolation on public.question_progress;
+create policy question_progress_user_isolation on public.question_progress
+  for all to omnilearn_app
+  using (user_id::text = nullif(current_setting('app.current_user_id', true), ''))
+  with check (user_id::text = nullif(current_setting('app.current_user_id', true), ''));
+
+alter table public.user_achievements enable row level security;
+alter table public.user_achievements force row level security;
+drop policy if exists user_achievements_user_isolation on public.user_achievements;
+create policy user_achievements_user_isolation on public.user_achievements
+  for all to omnilearn_app
+  using (user_id::text = nullif(current_setting('app.current_user_id', true), ''))
+  with check (user_id::text = nullif(current_setting('app.current_user_id', true), ''));
+
+alter table public.generation_log enable row level security;
+alter table public.generation_log force row level security;
+drop policy if exists generation_log_user_isolation on public.generation_log;
+create policy generation_log_user_isolation on public.generation_log
+  for all to omnilearn_app
+  using (user_id::text = nullif(current_setting('app.current_user_id', true), ''))
+  with check (user_id::text = nullif(current_setting('app.current_user_id', true), ''));
+
+alter table public.ai_log enable row level security;
+alter table public.ai_log force row level security;
+drop policy if exists ai_log_user_isolation on public.ai_log;
+create policy ai_log_user_isolation on public.ai_log
+  for all to omnilearn_app
+  using (user_id::text = nullif(current_setting('app.current_user_id', true), ''))
+  with check (user_id::text = nullif(current_setting('app.current_user_id', true), ''));
+
+alter table public.support_messages enable row level security;
+alter table public.support_messages force row level security;
+drop policy if exists support_messages_user_isolation on public.support_messages;
+create policy support_messages_user_isolation on public.support_messages
+  for all to omnilearn_app
+  using (user_id::text = nullif(current_setting('app.current_user_id', true), ''))
+  with check (user_id::text = nullif(current_setting('app.current_user_id', true), ''));
+
+-- Mensagens anônimas podem ser enviadas, mas ficam fora das leituras e alterações da aplicação.
+drop policy if exists support_messages_anonymous_insert on public.support_messages;
+create policy support_messages_anonymous_insert on public.support_messages
+  for insert to omnilearn_app
+  with check (user_id is null and nullif(current_setting('app.current_user_id', true), '') is null);
+
+commit;

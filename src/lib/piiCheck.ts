@@ -1,5 +1,5 @@
 /**
- * Verificação preventiva leve (client-side) de dados pessoais sensíveis / PII
+ * Verificação preventiva de dados pessoais sensíveis no navegador e no servidor
  * antes de enviar o texto extraído para inferência de IA externa (LGPD Art. 5º, II e Art. 6º, III).
  */
 
@@ -37,11 +37,13 @@ export interface PiiWarning {
   kinds: ('cpf' | 'card')[];
 }
 
+export const SENSITIVE_PII_ERROR = 'Conteúdo contém dados pessoais sensíveis não permitidos.';
+
 export function detectSensitivePii(text: string): PiiWarning | null {
   const kinds = new Set<'cpf' | 'card'>();
 
-  // CPF formatado (000.000.000-00) validado por dígito verificador
-  const cpfMatches = text.match(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g) ?? [];
+  // CPF com ou sem pontuação, validado pelos dígitos verificadores.
+  const cpfMatches = text.match(/\b(?:\d{3}\.\d{3}\.\d{3}-\d{2}|\d{11})\b/g) ?? [];
   for (const m of cpfMatches) {
     if (isValidCpf(m.replace(/\D/g, ''))) {
       kinds.add('cpf');
@@ -49,8 +51,8 @@ export function detectSensitivePii(text: string): PiiWarning | null {
     }
   }
 
-  // Cartão de crédito (4 blocos de 4 dígitos) validado por Luhn
-  const cardMatches = text.match(/\b(?:\d{4}[-\s]){3}\d{4}\b/g) ?? [];
+  // Cartão com ou sem separadores, validado por Luhn.
+  const cardMatches = text.match(/\b(?:(?:\d{4}[-\s]){3}\d{4}|\d{4}[-\s]\d{6}[-\s]\d{5}|\d{13,19})\b/g) ?? [];
   for (const m of cardMatches) {
     if (passesLuhn(m.replace(/\D/g, ''))) {
       kinds.add('card');

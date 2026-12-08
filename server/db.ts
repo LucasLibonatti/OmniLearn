@@ -1,6 +1,14 @@
-import { Pool, type QueryResultRow } from 'pg';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { Pool, type PoolClient, type QueryResultRow } from 'pg';
+import { logSafeError } from './logSafeError.js';
 
 let pool: Pool | null = null;
+const requestUser = new AsyncLocalStorage<string>();
+
+// Each query opens a short transaction so external calls never hold a connection.
+export function runWithRequestUser<T>(userId: string, fn: () => T): T {
+  return requestUser.run(userId, fn);
+}
 
 export function getPool(): Pool {
   if (pool) return pool;
@@ -8,22 +16,27 @@ export function getPool(): Pool {
   if (!url) {
     throw new Error('Variável de ambiente DATABASE_URL não configurada.');
   }
-  const isLocal = url.includes('localhost') || url.includes('127.0.0.1');
-  // Remove sslmode da query string quando configuramos `ssl` explicitamente na Pool,
-  // evitando o SECURITY WARNING do pg 8.x nos logs da Vercel.
-  let connectionString = url;
-  if (!isLocal) {
-    try {
-      const parsed = new URL(url);
-      parsed.searchParams.delete('sslmode');
-      connectionString = parsed.toString();
-    } catch {
-      connectionString = url.replace(/([?&])sslmode=[^&]*(&?)/i, (_, p1, p2) => (p1 === '?' && p2 ? '?' : p2 ? p1 : ''));
-    }
+  let connectionUrl: URL;
+  try {
+    connectionUrl = new URL(url);
+  } catch {
+    throw new Error('DATABASE_URL deve ser uma URL PostgreSQL válida.');
   }
+  if (connectionUrl.protocol !== 'postgres:' && connectionUrl.protocol !== 'postgresql:') {
+    throw new Error('DATABASE_URL deve ser uma URL PostgreSQL válida.');
+  }
+
+  const { hostname, searchParams } = connectionUrl;
+  const allowRelaxedSsl =
+    process.env.NODE_ENV === 'development' &&
+    (hostname === 'localhost' || hostname === '127.0.0.1') &&
+    searchParams.getAll('host').every((host) => host === hostname);
+
+  // O pg dá precedência às opções da URL sobre a configuração SSL do pool.
+  if (!allowRelaxedSsl) searchParams.set('sslmode', 'verify-full');
+
   pool = new Pool({
-    connectionString,
-    ssl: isLocal ? undefined : { rejectUnauthorized: false },
+    connectionString: connectionUrl.toString(),
     max: 5,
     idleTimeoutMillis: 15_000,
     connectionTimeoutMillis: 10_000,
@@ -35,7 +48,10 @@ export async function query<T extends QueryResultRow = QueryResultRow>(
   text: string,
   params?: unknown[],
 ): Promise<T[]> {
-  const res = await getPool().query<T>(text, params);
+  const userId = requestUser.getStore();
+  const res = userId === undefined
+    ? await getPool().query<T>(text, params)
+    : await withUserContext(userId, (client) => client.query<T>(text, params));
   return res.rows;
 }
 
@@ -45,6 +61,37 @@ export async function queryOne<T extends QueryResultRow = QueryResultRow>(
 ): Promise<T | null> {
   const rows = await query<T>(text, params);
   return rows[0] ?? null;
+}
+
+export async function withUserContext<T>(
+  userId: string | null,
+  fn: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+  if (userId !== null && !userId.trim()) {
+    throw new Error('withUserContext requer um userId válido.');
+  }
+
+  const client = await getPool().connect();
+  let discardClient = false;
+  try {
+    await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+    await client.query('SET LOCAL ROLE omnilearn_app');
+    // The empty context is used for anonymous support inserts.
+    await client.query("SELECT set_config('app.current_user_id', $1, true)", [userId ?? '']);
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackErr) {
+      discardClient = true;
+      logSafeError('Database rollback failed', rollbackErr);
+    }
+    throw err;
+  } finally {
+    client.release(discardClient);
+  }
 }
 
 // ===== Helpers de data em America/Sao_Paulo =====

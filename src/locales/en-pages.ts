@@ -1,4 +1,4 @@
-﻿/** Traduções EN para o app interno (pages_app.tsx). Chave = texto PT exato. */
+/** Traduções EN para o app interno (pages_app.tsx). Chave = texto PT exato. */
 export const EN_PAGES: Record<string, string> = {
   "Início": "Home",
   "Minhas matérias": "My subjects",

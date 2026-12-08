@@ -1,6 +1,9 @@
 import { Hono } from 'hono';
+import type { PoolClient } from 'pg';
+import { detectSensitivePii, SENSITIVE_PII_ERROR } from '../../src/lib/piiCheck.js';
 import type { AppEnv } from '../auth.js';
-import { query, queryOne, startOfDayISO, todaySP } from '../db.js';
+import { query, queryOne, withUserContext } from '../db.js';
+import { logSafeError } from '../logSafeError.js';
 
 type QType = 'multiple' | 'tf' | 'fill' | 'match' | 'short';
 type MaterialLang = 'pt' | 'en';
@@ -295,6 +298,18 @@ function sanitizeForApi(s: string): string {
     .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
 }
 
+function containsSensitivePii(texts: (string | null)[]): boolean {
+  return texts.some((text) => text !== null && detectSensitivePii(sanitizeForApi(text)) !== null);
+}
+
+async function withDailyQuota<T>(userId: string, reserve: (client: PoolClient) => Promise<T>): Promise<T> {
+  return withUserContext(userId, async (client) => {
+    await client.query("SET LOCAL TIME ZONE 'America/Sao_Paulo'");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1 || ':' || current_date::text));", [userId]);
+    return reserve(client);
+  });
+}
+
 async function callGroq(opts: {
   systemPrompt: string;
   userPrompt: string;
@@ -342,7 +357,7 @@ async function callGroq(opts: {
     });
   } catch (err) {
     if ((err as Error)?.name === 'AbortError') {
-      console.error(`${providerLabel} timeout após ${opts.timeoutMs ?? 45_000}ms`);
+      logSafeError('AI provider timeout', { status: 408 }, { provider: providerLabel });
       throw new GroqError(408);
     }
     throw err;
@@ -351,8 +366,8 @@ async function callGroq(opts: {
   }
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    console.error(`${providerLabel} error ${res.status}:`, errText.slice(0, 500));
+    logSafeError('AI provider error', { status: res.status }, { provider: providerLabel });
+    await res.body?.cancel().catch(() => {});
     // Se um modelo legado (ex.: llama-3.3-70b-versatile) retornar 404 na Groq, tenta automaticamente os modelos ativos.
     if (!isNvidia && res.status === 404) {
       const idx = GROQ_FALLBACK_MODELS.indexOf(opts.model);
@@ -405,7 +420,7 @@ function parseQuestions(raw: string): RawQuestion[] {
     if (Array.isArray((parsed as { questions?: unknown })?.questions)) {
       return (parsed as { questions: RawQuestion[] }).questions;
     }
-  } catch {
+  } catch (err) {
     // Recuperação se o JSON truncou na última questão: tenta fechar o array após o último objeto completo.
     const arrStart = cleaned.indexOf('[');
     if (arrStart >= 0) {
@@ -422,7 +437,7 @@ function parseQuestions(raw: string): RawQuestion[] {
         cut = cleaned.lastIndexOf('}', cut - 1);
       }
     }
-    console.error('generate-questions: JSON inválido da IA:', cleaned.slice(0, 500));
+    logSafeError('generate-questions: JSON inválido da IA', err);
   }
   return [];
 }
@@ -470,16 +485,6 @@ aiRoutes.post('/generate-questions', async (c) => {
   );
   if (!subject) return c.json({ error: 'Matéria não encontrada.' }, 404);
 
-  const usedRow = await queryOne<{ c: string }>(
-    `select count(*)::text as c from public.generation_log
-     where user_id = $1 and status = 'success' and created_at >= $2::timestamptz`,
-    [user.id, startOfDayISO(todaySP())],
-  );
-  const isUnlimited = UNLIMITED.has(user.email.toLowerCase()) || UNLIMITED.has(user.id.toLowerCase());
-  if (!isUnlimited && Number(usedRow?.c ?? 0) >= LIMIT) {
-    return c.json({ error: `Você atingiu o limite de ${LIMIT} gerações por dia. Tente novamente amanhã.` }, 429);
-  }
-
   const materials = await query<{ id: string; extracted_text: string | null }>(
     `select id, extracted_text from public.materials where subject_id = $1::uuid and user_id = $2`,
     [subjectId, user.id],
@@ -495,30 +500,47 @@ aiRoutes.post('/generate-questions', async (c) => {
   );
   const existingPrompts = existingQs.map((q) => q.prompt).filter(Boolean);
   const existingTopics = [...new Set(existingQs.map((q) => q.topic).filter(Boolean))];
+  const fullText = withText.map((m) => m.extracted_text).join('\n\n---\n\n');
+  if (containsSensitivePii([fullText, subject.name, subject.topic, ...existingTopics, ...existingPrompts])) {
+    return c.json({ error: SENSITIVE_PII_ERROR }, 400);
+  }
 
-  const logRow = await queryOne<{ id: string }>(
-    `insert into public.generation_log (user_id, material_id, status) values ($1, $2::uuid, 'generating') returning id`,
-    [user.id, withText[0].id],
-  );
-  const logId = logRow?.id;
-
-  await query(`update public.materials set status = 'generating', error_message = null where subject_id = $1::uuid and user_id = $2`, [
-    subjectId,
-    user.id,
-  ]);
+  const isUnlimited = UNLIMITED.has(user.email.toLowerCase()) || UNLIMITED.has(user.id.toLowerCase());
+  const logId = await withDailyQuota(user.id, async (client) => {
+    if (!isUnlimited) {
+      const { rows } = await client.query<{ c: string }>(
+        `select count(*)::text as c from public.generation_log
+         where user_id = $1 and status in ('success', 'generating')
+           and created_at >= current_date::timestamptz and created_at < (current_date + 1)::timestamptz`,
+        [user.id],
+      );
+      if (Number(rows[0].c) >= LIMIT) return null;
+    }
+    const { rows } = await client.query<{ id: string }>(
+      `insert into public.generation_log (user_id, material_id, status) values ($1, $2::uuid, 'generating') returning id`,
+      [user.id, withText[0].id],
+    );
+    return rows[0].id;
+  });
+  if (logId === null) {
+    return c.json({ error: `Você atingiu o limite de ${LIMIT} gerações por dia. Tente novamente amanhã.` }, 429);
+  }
 
   const fail = async (message: string, status: 429 | 413 | 502) => {
+    await query(`update public.generation_log set status = 'error' where id = $1::uuid`, [logId]);
     await query(`update public.materials set status = 'error', error_message = $1 where subject_id = $2::uuid and user_id = $3`, [
       message,
       subjectId,
       user.id,
     ]);
-    if (logId) await query(`update public.generation_log set status = 'error' where id = $1::uuid`, [logId]);
     return c.json({ error: message }, status);
   };
 
   try {
-    const fullText = withText.map((m) => m.extracted_text as string).join('\n\n---\n\n');
+    await query(`update public.materials set status = 'generating', error_message = null where subject_id = $1::uuid and user_id = $2`, [
+      subjectId,
+      user.id,
+    ]);
     const lang = detectLang(fullText);
     const systemPrompt = buildSystemPrompt(lang, existingTopics, existingPrompts);
     const allCleaned: CleanQuestion[] = [];
@@ -568,7 +590,7 @@ aiRoutes.post('/generate-questions', async (c) => {
         addQuestions(parseQuestions(raw1));
       } catch (err) {
         lastErr = err;
-        console.error('Groq lote 1 falhou:', err);
+        logSafeError('Groq lote falhou', err, { batch: 1 });
       }
 
       try {
@@ -585,7 +607,7 @@ aiRoutes.post('/generate-questions', async (c) => {
         addQuestions(parseQuestions(raw2));
       } catch (err) {
         lastErr = err;
-        console.error('Groq lote 2 falhou:', err);
+        logSafeError('Groq lote falhou', err, { batch: 2 });
       }
 
       // Só propaga o erro se NENHUM lote gerou questões válidas.
@@ -614,10 +636,10 @@ aiRoutes.post('/generate-questions', async (c) => {
         );
         for (const r of results) {
           if (r.status === 'fulfilled') addQuestions(parseQuestions(r.value));
-          else console.error('NVIDIA lote falhou:', r.reason);
+          else logSafeError('NVIDIA lote falhou', r.reason);
         }
       } catch (err) {
-        console.error('NVIDIA falhou, usando Groq como reserva:', err);
+        logSafeError('NVIDIA falhou, usando Groq como reserva', err);
       }
       if (allCleaned.length < 8) {
         await runGroq(sampleSection(chunk1, 8_000), sampleSection(chunk2, 8_000));
@@ -665,7 +687,7 @@ aiRoutes.post('/generate-questions', async (c) => {
       subjectId,
       user.id,
     ]);
-    if (logId) await query(`update public.generation_log set status = 'success' where id = $1::uuid`, [logId]);
+    await query(`update public.generation_log set status = 'success' where id = $1::uuid`, [logId]);
 
     return c.json({ inserted: limited.length });
   } catch (err) {
@@ -678,7 +700,7 @@ aiRoutes.post('/generate-questions', async (c) => {
     if (err instanceof GroqError && err.status === 408) {
       return await fail('A IA demorou mais que o esperado para responder. Tente novamente em instantes.', 502);
     }
-    console.error('generate-questions error:', err);
+    logSafeError('generate-questions error', err);
     return await fail('Não foi possível gerar as questões agora. Tente novamente em instantes.', 502);
   }
 });
@@ -694,14 +716,19 @@ aiRoutes.post('/tools', async (c) => {
 
   const body = (await c.req.json().catch(() => ({}))) as { action?: string; subject_id?: string; question_id?: string };
 
-  const usedRow = await queryOne<{ c: string }>(
-    `select count(*)::text as c from public.ai_log where user_id = $1 and created_at >= $2::timestamptz`,
-    [user.id, startOfDayISO(todaySP())],
-  );
-  if (Number(usedRow?.c ?? 0) >= AI_DAILY_LIMIT) {
-    return c.json({ error: `Você atingiu o limite de ${AI_DAILY_LIMIT} usos da IA por dia. Tente novamente amanhã.` }, 429);
-  }
-  await query(`insert into public.ai_log (user_id, action) values ($1, $2)`, [user.id, body.action ?? 'unknown']);
+  const quotaExceeded = () =>
+    c.json({ error: `Você atingiu o limite de ${AI_DAILY_LIMIT} usos da IA por dia. Tente novamente amanhã.` }, 429);
+  const reserveToolUse = (action: 'summary' | 'explain') =>
+    withDailyQuota(user.id, async (client) => {
+      const { rows } = await client.query<{ c: string }>(
+        `select count(*)::text as c from public.ai_log
+         where user_id = $1 and created_at >= current_date::timestamptz and created_at < (current_date + 1)::timestamptz`,
+        [user.id],
+      );
+      if (Number(rows[0].c) >= AI_DAILY_LIMIT) return false;
+      await client.query(`insert into public.ai_log (user_id, action) values ($1, $2)`, [user.id, action]);
+      return true;
+    });
 
   try {
     if (body.action === 'summary') {
@@ -721,6 +748,10 @@ aiRoutes.post('/tools', async (c) => {
         .filter((t): t is string => !!t && t.trim().length > 0)
         .join('\n\n---\n\n');
       if (!content.trim()) return c.json({ error: 'Esta matéria ainda não tem texto para resumir.' }, 400);
+      if (containsSensitivePii([content, subject.name, subject.topic])) {
+        return c.json({ error: SENSITIVE_PII_ERROR }, 400);
+      }
+      if (!(await reserveToolUse('summary'))) return quotaExceeded();
 
       const lang = detectLang(content);
       const sysPrompt =
@@ -768,8 +799,14 @@ aiRoutes.post('/tools', async (c) => {
           `select extracted_text from public.materials where subject_id = $1::uuid and user_id = $2 limit 1`,
           [q.subject_id, user.id],
         );
-        if (mat?.extracted_text) materialContext = mat.extracted_text.slice(0, 2000);
+        materialContext = mat?.extracted_text ?? '';
       }
+
+      if (containsSensitivePii([q.prompt, q.answer, q.explanation, materialContext])) {
+        return c.json({ error: SENSITIVE_PII_ERROR }, 400);
+      }
+      if (!(await reserveToolUse('explain'))) return quotaExceeded();
+      materialContext = materialContext.slice(0, 2000);
 
       const lang = detectLang(`${q.prompt} ${q.answer} ${q.explanation ?? ''}`);
       const sysPrompt =
@@ -808,7 +845,7 @@ aiRoutes.post('/tools', async (c) => {
       if (e.status === 429) return c.json({ error: 'Muitas solicitações em pouco tempo. Aguarde um instante.' }, 429);
       if (e.status === 413) return c.json({ error: 'O conteúdo é grande demais para resumir de uma vez.' }, 413);
     }
-    console.error('ai/tools error:', e);
+    logSafeError('ai/tools error', e);
     return c.json({ error: 'Não foi possível processar agora. Tente novamente mais tarde.' }, 502);
   }
 });

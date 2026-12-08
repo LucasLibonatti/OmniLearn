@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { detectSensitivePii, SENSITIVE_PII_ERROR } from '../../src/lib/piiCheck.js';
 import type { AppEnv } from '../auth.js';
 import { query, queryOne, spDate, streakFromDates } from '../db.js';
 
@@ -280,6 +281,7 @@ subjectsRoutes.post('/:id/materials', async (c) => {
     extracted_text?: string;
   };
   const text = (body.extracted_text ?? '').trim();
+  if (detectSensitivePii(text)) return c.json({ error: SENSITIVE_PII_ERROR }, 400);
   if (text.length < 200) {
     return c.json({ error: 'O conteúdo precisa ter pelo menos 200 caracteres.' }, 400);
   }
