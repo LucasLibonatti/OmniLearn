@@ -302,10 +302,19 @@ function containsSensitivePii(texts: (string | null)[]): boolean {
   return texts.some((text) => text !== null && detectSensitivePii(sanitizeForApi(text)) !== null);
 }
 
-async function withDailyQuota<T>(userId: string, reserve: (client: PoolClient) => Promise<T>): Promise<T> {
+async function withDailyQuota<T>(
+  userId: string,
+  feature: 'generation' | 'tools',
+  reserve: (client: PoolClient) => Promise<T>,
+): Promise<T> {
   return withUserContext(userId, async (client) => {
     await client.query("SET LOCAL TIME ZONE 'America/Sao_Paulo'");
-    await client.query("SELECT pg_advisory_xact_lock(hashtext($1 || ':' || current_date::text));", [userId]);
+    // A chave usa o mesmo dia da transação que a consulta de contagem.
+    const { rows } = await client.query<{ day: string }>(
+      "SELECT to_char(current_date, 'YYYY-MM-DD') AS day",
+    );
+    const key = `ai_quota:${userId}:${feature}:${rows[0].day}`;
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [key]);
     return reserve(client);
   });
 }
@@ -506,7 +515,7 @@ aiRoutes.post('/generate-questions', async (c) => {
   }
 
   const isUnlimited = UNLIMITED.has(user.email.toLowerCase()) || UNLIMITED.has(user.id.toLowerCase());
-  const logId = await withDailyQuota(user.id, async (client) => {
+  const logId = await withDailyQuota(user.id, 'generation', async (client) => {
     if (!isUnlimited) {
       const { rows } = await client.query<{ c: string }>(
         `select count(*)::text as c from public.generation_log
@@ -719,7 +728,7 @@ aiRoutes.post('/tools', async (c) => {
   const quotaExceeded = () =>
     c.json({ error: `Você atingiu o limite de ${AI_DAILY_LIMIT} usos da IA por dia. Tente novamente amanhã.` }, 429);
   const reserveToolUse = (action: 'summary' | 'explain') =>
-    withDailyQuota(user.id, async (client) => {
+    withDailyQuota(user.id, 'tools', async (client) => {
       const { rows } = await client.query<{ c: string }>(
         `select count(*)::text as c from public.ai_log
          where user_id = $1 and created_at >= current_date::timestamptz and created_at < (current_date + 1)::timestamptz`,

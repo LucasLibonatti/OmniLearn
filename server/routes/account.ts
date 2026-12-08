@@ -116,10 +116,11 @@ supportRoute.post('/', async (c) => {
     return c.json({ error: 'Mensagem muito longa (máximo 5.000 caracteres).' }, 400);
   }
   const suppliedEmail = body?.email;
-  const email = user?.email ?? (typeof suppliedEmail === 'string' ? suppliedEmail.trim() : '');
+  const guestEmail = !user && typeof suppliedEmail === 'string' ? suppliedEmail.trim() : '';
   if (
-    (!user && suppliedEmail != null && typeof suppliedEmail !== 'string') ||
-    (email && (email.length > 160 || email.indexOf('@') > 64 || !SUPPORT_EMAIL.test(email)))
+    !user &&
+    suppliedEmail !== undefined &&
+    (guestEmail.length > 160 || guestEmail.indexOf('@') > 64 || !SUPPORT_EMAIL.test(guestEmail))
   ) {
     return c.json({ error: 'Informe um e-mail válido.' }, 400);
   }
@@ -130,7 +131,7 @@ supportRoute.post('/', async (c) => {
       [
         user?.id ?? null,
         (typeof body?.name === 'string' && body.name.trim().slice(0, 120)) || null,
-        email || null,
+        user?.email ?? (guestEmail || null),
         (typeof body?.subject === 'string' && body.subject.trim().slice(0, 160)) || null,
         message,
       ],
